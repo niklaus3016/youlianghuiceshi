@@ -41,14 +41,14 @@ public class GDTAdPlugin extends Plugin {
     @PluginMethod
     public void loadRewardVideoAd(PluginCall call) {
         String posId = call.getString("adId");
-        Number bidFloor = call.getNumber("bidFloor");
+        Integer bidFloor = call.getInt("bidFloor");
 
         if (posId == null || posId.isEmpty()) {
             call.reject("广告位ID不能为空");
             return;
         }
 
-        int floor = (bidFloor != null) ? bidFloor.intValue() : 0;
+        int floor = (bidFloor != null) ? bidFloor : 0;
         Log.d(TAG, ">>> loadRewardVideoAd adId=" + posId + ", bidFloor=" + floor + " 分");
 
         Activity activity = getActivity();
@@ -320,8 +320,8 @@ public class GDTAdPlugin extends Plugin {
     @PluginMethod
     public void sendWinNotification(PluginCall call) {
         String posId = call.getString("adId");
-        Number winPrice = call.getNumber("winPrice");
-        Number highestLossPrice = call.getNumber("highestLossPrice");
+        Integer winPrice = call.getInt("winPrice");
+        Integer highestLossPrice = call.getInt("highestLossPrice");
 
         if (posId == null || winPrice == null || highestLossPrice == null) {
             call.reject("参数不完整：adId, winPrice, highestLossPrice 必填");
@@ -356,8 +356,8 @@ public class GDTAdPlugin extends Plugin {
     @PluginMethod
     public void sendLossNotification(PluginCall call) {
         String posId = call.getString("adId");
-        Number winPrice = call.getNumber("winPrice");
-        Number lossReason = call.getNumber("lossReason");
+        Integer winPrice = call.getInt("winPrice");
+        Integer lossReason = call.getInt("lossReason");
         String adnId = call.getString("adnId");
 
         if (posId == null || winPrice == null || lossReason == null || adnId == null) {
