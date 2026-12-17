@@ -11,34 +11,45 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.qq.e.ads.rewardvideo.RewardVideoAD;
 import com.qq.e.ads.rewardvideo.RewardVideoADListener;
 import com.qq.e.ads.rewardvideo.ServerSideVerificationOptions;
+import com.qq.e.comm.constants.BiddingLossReason;
 import com.qq.e.comm.listeners.NegativeFeedbackListener;
+import com.qq.e.comm.pi.IBidding;
 import com.qq.e.comm.pi.IReward;
 import com.qq.e.comm.util.AdError;
 
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
 @CapacitorPlugin(name = "GDTAd")
 public class GDTAdPlugin extends Plugin {
 
-    private static final String TAG = "GDTAdPlugin";
-    private RewardVideoAD mRewardVideoAD;
-    private RewardVideoADListener mRewardVideoADListener;  // 保持强引用，防止GC回收
+    private static final String TAG = "[BIDDING] GDTAd";
+
+    // 并发竞价模式：同时管理多个 RewardVideoAD 实例
+    private final Map<String, RewardVideoAD> mAdMap = new HashMap<>();
+    private final Map<String, RewardVideoADListener> mListenerMap = new HashMap<>();
+
     private PluginCall pendingShowCall;
+    private String mCurrentShowAdId = null;
     private boolean isRewardGiven = false;
-    private double mSavedEcpm = 0;  // 保价广告位在onADLoad时获取的ECPM
-    private String mSavedEcpmLevel = "";
+    private String mCurrentRewardAdId = null;
+
     private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
 
+    // ========== 加载广告 ==========
     @PluginMethod
     public void loadRewardVideoAd(PluginCall call) {
         String posId = call.getString("adId");
+        Number bidFloor = call.getNumber("bidFloor");
+
         if (posId == null || posId.isEmpty()) {
             call.reject("广告位ID不能为空");
             return;
         }
 
-        Log.d(TAG, "加载广告位: " + posId);
+        int floor = (bidFloor != null) ? bidFloor.intValue() : 0;
+        Log.d(TAG, ">>> loadRewardVideoAd adId=" + posId + ", bidFloor=" + floor + " 分");
 
         Activity activity = getActivity();
         if (activity == null) {
@@ -48,123 +59,106 @@ public class GDTAdPlugin extends Plugin {
 
         activity.runOnUiThread(() -> {
             try {
-                // 重置状态
-                isRewardGiven = false;
-                mSavedEcpm = 0;
-                mSavedEcpmLevel = "";
+                // 清理旧实例（如果有）
+                cleanupAd(posId);
 
                 // 创建监听器并保存为成员变量，防止被GC回收
-                mRewardVideoADListener = new RewardVideoADListener() {
+                RewardVideoADListener listener = new RewardVideoADListener() {
                     @Override
                     public void onADLoad() {
-                        Log.d(TAG, "广告加载成功 onADLoad");
+                        Log.d(TAG, "[" + posId + "] onADLoad — 加载成功");
 
-                        // 按照官方文档获取广告信息
                         try {
-                            mSavedEcpm = mRewardVideoAD.getECPM();
-                            mSavedEcpmLevel = mRewardVideoAD.getECPMLevel();
+                            RewardVideoAD ad = mAdMap.get(posId);
+                            if (ad == null) return;
 
-                            int rewardAdType = mRewardVideoAD.getRewardAdType();
-                            long videoDuration = mRewardVideoAD.getVideoDuration();
+                            // 获取 SDK 真实出价（客户端竞价核心！）
+                            double realEcpm = ad.getECPM();
+                            String ecpmLevel = ad.getECPMLevel();
+                            Log.d(TAG, "[" + posId + "] SDK真实出价 eCPM=" + realEcpm + ", eCPMLevel=" + ecpmLevel);
 
-                            Log.d(TAG, "广告类型: " + (rewardAdType == RewardVideoAD.REWARD_TYPE_VIDEO ? "视频" : "页面"));
-                            Log.d(TAG, "视频时长: " + videoDuration + "ms");
-                            Log.d(TAG, "ECPM: " + mSavedEcpm + ", ECPMLevel: " + mSavedEcpmLevel);
+                            // 传给前端：带 adId + 真实 eCPM
+                            JSObject payload = new JSObject();
+                            payload.put("adId", posId);
+                            payload.put("ecpm", realEcpm);
+                            payload.put("ecpmLevel", ecpmLevel);
 
-                            Map<String, Object> extraInfo = mRewardVideoAD.getExtraInfo();
+                            Map<String, Object> extraInfo = ad.getExtraInfo();
                             if (extraInfo != null) {
-                                Log.d(TAG, "ExtraInfo mp: " + extraInfo.get("mp") + ", request_id: " + extraInfo.get("request_id"));
+                                payload.put("mp", String.valueOf(extraInfo.get("mp")));
+                                payload.put("requestId", String.valueOf(extraInfo.get("request_id")));
                             }
-                        } catch (Exception e) {
-                            Log.w(TAG, "获取广告信息失败: " + e.getMessage());
-                        }
 
-                        notifyListeners("onADLoad", new JSObject());
+                            notifyListeners("onADLoad", payload);
+                        } catch (Exception e) {
+                            Log.w(TAG, "[" + posId + "] 获取真实eCPM失败: " + e.getMessage());
+                            JSObject payload = new JSObject();
+                            payload.put("adId", posId);
+                            payload.put("ecpm", 0);
+                            payload.put("ecpmLevel", "");
+                            notifyListeners("onADLoad", payload);
+                        }
                     }
 
                     @Override
                     public void onVideoCached() {
-                        Log.d(TAG, "视频缓存成功 onVideoCached");
-                        notifyListeners("onVideoCached", new JSObject());
+                        Log.d(TAG, "[" + posId + "] onVideoCached — 视频缓存成功");
+                        JSObject payload = new JSObject();
+                        payload.put("adId", posId);
+                        notifyListeners("onVideoCached", payload);
                     }
 
                     @Override
                     public void onADShow() {
-                        Log.d(TAG, "广告展示 onADShow");
-                        notifyListeners("onADShow", new JSObject());
+                        Log.d(TAG, "[" + posId + "] onADShow — 广告展示");
+                        JSObject payload = new JSObject();
+                        payload.put("adId", posId);
+                        notifyListeners("onADShow", payload);
                     }
 
                     @Override
                     public void onADExpose() {
-                        Log.d(TAG, "广告曝光 onADExpose");
-                        notifyListeners("onADExpose", new JSObject());
+                        Log.d(TAG, "[" + posId + "] onADExpose — 广告曝光");
+                        JSObject payload = new JSObject();
+                        payload.put("adId", posId);
+                        notifyListeners("onADExpose", payload);
                     }
 
                     @Override
                     public void onReward(Map<String, Object> map) {
-                        // 与官方 Demo 一致：获取 TRANS_ID 和 DEV_EXT
-                        Log.i(TAG, "onReward " + map.get(ServerSideVerificationOptions.TRANS_ID) + " " + map.get(IReward.DEV_EXT));
-                        Log.d(TAG, "onReward 完整map: " + map);
-                        isRewardGiven = true;
-                        completeReward("onReward", map);
-                    }
+                        Log.i(TAG, "[" + posId + "] onReward — 触发奖励: " + map);
 
-                    @Override
-                    public void onADClick() {
-                        Log.d(TAG, "广告点击 onADClick");
-                        notifyListeners("onADClick", new JSObject());
-                    }
-
-                    @Override
-                    public void onVideoComplete() {
-                        Log.d(TAG, "视频播放完成 onVideoComplete, savedEcpm=" + mSavedEcpm);
-                        // 保价广告位：用保存的ECPM判断奖励
-                        // ECPM有值就说明广告有效，用户看完了就应该给奖励
-                        if (!isRewardGiven && mSavedEcpm > 0) {
-                            Log.d(TAG, "保价广告位：ECPM有效，发放奖励");
-                            isRewardGiven = true;
-                            completeReward("onVideoComplete", null);
-                        } else if (!isRewardGiven) {
-                            Log.d(TAG, "保价广告位：ECPM为0，可能是无效广告");
+                        // 只有当前正在 show 的广告位才处理奖励
+                        if (!posId.equals(mCurrentShowAdId)) {
+                            Log.d(TAG, "[" + posId + "] onReward 忽略（不是当前展示的广告位）");
+                            return;
                         }
-                        notifyListeners("onVideoComplete", new JSObject());
-                    }
 
-                    private void completeReward(String source, Map<String, Object> map) {
+                        isRewardGiven = true;
+                        mCurrentRewardAdId = posId;
+
                         JSObject result = new JSObject();
                         result.put("rewardVerify", true);
-                        result.put("rewardSource", source);
+                        result.put("adId", posId);
+                        result.put("rewardSource", "onReward");
 
-                        // 使用官方文档要求的 ServerSideVerificationOptions.TRANS_ID
                         if (map != null && map.containsKey(ServerSideVerificationOptions.TRANS_ID)) {
                             result.put("transid", map.get(ServerSideVerificationOptions.TRANS_ID));
                         }
-                        // 同时添加 DEV_EXT
                         if (map != null && map.containsKey(IReward.DEV_EXT)) {
                             result.put("devExt", map.get(IReward.DEV_EXT));
                         }
 
-                        // 优先使用onADLoad时保存的ECPM（更可靠）
-                        double ecpmValue = mSavedEcpm;
-                        String ecpmLevel = mSavedEcpmLevel;
-
-                        // 如果保存的ECPM为0，再尝试实时获取
-                        if (ecpmValue == 0 && mRewardVideoAD != null) {
-                            try {
-                                ecpmValue = mRewardVideoAD.getECPM();
-                                ecpmLevel = mRewardVideoAD.getECPMLevel();
-                                Log.d(TAG, "实时获取ECPM: " + ecpmValue + ", ECPMLevel: " + ecpmLevel);
-                            } catch (Exception e) {
-                                Log.w(TAG, "实时获取ECPM失败: " + e.getMessage());
+                        // 返回 SDK 真实 eCPM
+                        try {
+                            RewardVideoAD ad = mAdMap.get(posId);
+                            if (ad != null) {
+                                result.put("ecpm", ad.getECPM());
+                                result.put("ecpmLevel", ad.getECPMLevel());
                             }
-                        }
-
-                        result.put("ecpm", ecpmValue);
-                        result.put("ecpmLevel", ecpmLevel);
-                        Log.d(TAG, "最终返回的ECPM: " + ecpmValue + ", ECPMLevel: " + ecpmLevel + ", source: " + source);
+                        } catch (Exception ignored) {}
 
                         notifyListeners("onReward", result);
-                        Log.d(TAG, "已通知前端 onReward (source: " + source + ")");
 
                         if (pendingShowCall != null) {
                             Log.d(TAG, "resolve pendingShowCall (奖励成功)");
@@ -174,28 +168,78 @@ public class GDTAdPlugin extends Plugin {
                     }
 
                     @Override
+                    public void onADClick() {
+                        Log.d(TAG, "[" + posId + "] onADClick — 广告点击");
+                        JSObject payload = new JSObject();
+                        payload.put("adId", posId);
+                        notifyListeners("onADClick", payload);
+                    }
+
+                    @Override
+                    public void onVideoComplete() {
+                        Log.d(TAG, "[" + posId + "] onVideoComplete — 视频播放完成");
+
+                        if (!posId.equals(mCurrentShowAdId)) return;
+
+                        // 兜底：如果 onReward 没触发但视频看完了，且有有效 eCPM，也发奖励
+                        if (!isRewardGiven) {
+                            try {
+                                RewardVideoAD ad = mAdMap.get(posId);
+                                if (ad != null && ad.getECPM() > 0) {
+                                    Log.d(TAG, "[" + posId + "] 兜底发奖：onVideoComplete + eCPM有效");
+                                    isRewardGiven = true;
+
+                                    JSObject result = new JSObject();
+                                    result.put("rewardVerify", true);
+                                    result.put("adId", posId);
+                                    result.put("rewardSource", "onVideoComplete");
+                                    result.put("ecpm", ad.getECPM());
+                                    result.put("ecpmLevel", ad.getECPMLevel());
+
+                                    notifyListeners("onReward", result);
+
+                                    if (pendingShowCall != null) {
+                                        pendingShowCall.resolve(result);
+                                        pendingShowCall = null;
+                                    }
+                                }
+                            } catch (Exception ignored) {}
+                        }
+
+                        JSObject payload = new JSObject();
+                        payload.put("adId", posId);
+                        notifyListeners("onVideoComplete", payload);
+                    }
+
+                    @Override
                     public void onADClose() {
-                        Log.d(TAG, "广告关闭 onADClose, isRewardGiven=" + isRewardGiven + ", savedEcpm=" + mSavedEcpm);
-                        notifyListeners("onADClose", new JSObject());
+                        Log.d(TAG, "[" + posId + "] onADClose — 广告关闭, isRewardGiven=" + isRewardGiven);
+
+                        JSObject payload = new JSObject();
+                        payload.put("adId", posId);
+                        notifyListeners("onADClose", payload);
+
+                        // 只有当前展示的广告位才需要处理 pendingShowCall
+                        if (!posId.equals(mCurrentShowAdId)) return;
 
                         // 延迟处理，给 onReward/onVideoComplete 足够时间先执行
                         handler.postDelayed(() -> {
                             if (pendingShowCall != null) {
                                 if (isRewardGiven) {
                                     Log.d(TAG, "onADClose delayed: 奖励已发放");
-                                } else if (mSavedEcpm > 0) {
-                                    // 兜底：ECPM有值说明广告有效，即使onVideoComplete没触发也发放奖励
-                                    Log.d(TAG, "onADClose delayed: 兜底发奖，ECPM有效(" + mSavedEcpm + ")");
-                                    isRewardGiven = true;
-                                    completeReward("onADClose_fallback", null);
                                 } else {
-                                    Log.d(TAG, "onADClose delayed: ECPM为0，判定为失败");
+                                    Log.d(TAG, "onADClose delayed: 未获得奖励，判定失败");
                                     JSObject result = new JSObject();
                                     result.put("rewardVerify", false);
+                                    result.put("adId", posId);
                                     result.put("ecpm", 0);
                                     pendingShowCall.resolve(result);
                                     pendingShowCall = null;
                                 }
+                            }
+                            // 重置当前广告位标记
+                            if (posId.equals(mCurrentShowAdId)) {
+                                mCurrentShowAdId = null;
                             }
                         }, 500);
                     }
@@ -203,43 +247,66 @@ public class GDTAdPlugin extends Plugin {
                     @Override
                     public void onError(AdError adError) {
                         String msg = String.format(Locale.getDefault(),
-                                "onError, error code: %d, error msg: %s",
+                                "onError, code=%d, msg=%s",
                                 adError.getErrorCode(), adError.getErrorMsg());
-                        Log.e(TAG, "广告错误: " + msg);
+                        Log.e(TAG, "[" + posId + "] " + msg);
+
+                        // 有错误的广告位也做竞败回传（NO_AD 原因）
+                        try {
+                            RewardVideoAD ad = mAdMap.get(posId);
+                            if (ad instanceof IBidding) {
+                                // 这个广告位没加载成功，等前端知道后可以决定是否上报
+                                // 这里只需要通知前端 error
+                            }
+                        } catch (Exception ignored) {}
 
                         JSObject errorObj = new JSObject();
+                        errorObj.put("adId", posId);
                         errorObj.put("error", adError.getErrorMsg());
                         errorObj.put("errorCode", adError.getErrorCode());
                         notifyListeners("onError", errorObj);
 
-                        if (pendingShowCall != null) {
+                        // 如果是当前正在展示的广告位出错
+                        if (posId.equals(mCurrentShowAdId) && pendingShowCall != null) {
                             pendingShowCall.reject(msg);
                             pendingShowCall = null;
                         }
                     }
                 };
 
-                // 创建 RewardVideoAD，有声播放（与官方 Demo 一致）
-                mRewardVideoAD = new RewardVideoAD(activity, posId, mRewardVideoADListener, true);
+                // 保存 listener 引用
+                mListenerMap.put(posId, listener);
 
-                // 设置负面反馈监听器（官方文档要求）
-                mRewardVideoAD.setNegativeFeedbackListener(new NegativeFeedbackListener() {
+                // 创建 RewardVideoAD（有声播放）
+                RewardVideoAD ad = new RewardVideoAD(activity, posId, listener, true);
+                mAdMap.put(posId, ad);
+
+                // 设置负面反馈监听器
+                ad.setNegativeFeedbackListener(new NegativeFeedbackListener() {
                     @Override
                     public void onComplainSuccess() {
-                        Log.i(TAG, "onComplainSuccess: 用户反馈成功");
+                        Log.i(TAG, "[" + posId + "] 用户反馈成功");
                     }
                 });
 
-                // 设置服务端验证选项（与官方 Demo 一致，即使没有服务端也建议设置）
+                // 设置服务端验证选项
                 ServerSideVerificationOptions options = new ServerSideVerificationOptions.Builder()
                         .setCustomData("APP's custom data")
                         .setUserId("APP's user id for server verify")
                         .build();
-                mRewardVideoAD.setServerSideVerificationOptions(options);
-                Log.d(TAG, "已设置 ServerSideVerificationOptions");
+                ad.setServerSideVerificationOptions(options);
+
+                // 设竞价底价（loadAD 之前调，确保本次竞价就生效）
+                if (floor > 0) {
+                    ad.setBidECPM(floor);
+                    Log.d(TAG, "[" + posId + "] ✅ setBidECPM(" + floor + ") 已设置底价");
+                } else {
+                    Log.d(TAG, "[" + posId + "] bidFloor=0，不设底价（接收所有出价）");
+                }
 
                 // 加载广告
-                mRewardVideoAD.loadAD();
+                ad.loadAD();
+                Log.d(TAG, "[" + posId + "] loadAD() 已调用");
                 call.resolve();
 
             } catch (Exception e) {
@@ -249,60 +316,176 @@ public class GDTAdPlugin extends Plugin {
         });
     }
 
+    // ========== 竞胜回传 ==========
+    @PluginMethod
+    public void sendWinNotification(PluginCall call) {
+        String posId = call.getString("adId");
+        Number winPrice = call.getNumber("winPrice");
+        Number highestLossPrice = call.getNumber("highestLossPrice");
+
+        if (posId == null || winPrice == null || highestLossPrice == null) {
+            call.reject("参数不完整：adId, winPrice, highestLossPrice 必填");
+            return;
+        }
+
+        Log.d(TAG, ">>> sendWinNotification adId=" + posId + ", winPrice=" + winPrice + ", highestLossPrice=" + highestLossPrice);
+
+        try {
+            RewardVideoAD ad = mAdMap.get(posId);
+            if (ad == null) {
+                call.reject("广告位 " + posId + " 未加载");
+                return;
+            }
+
+            // RewardVideoAD 实现了 IBidding 接口
+            IBidding bidding = (IBidding) ad;
+            Map<String, Object> params = new HashMap<>();
+            params.put(IBidding.EXPECT_COST_PRICE, winPrice.intValue());
+            params.put(IBidding.HIGHEST_LOSS_PRICE, highestLossPrice.intValue());
+            bidding.sendWinNotification(params);
+
+            Log.d(TAG, "[" + posId + "] ✅ 竞胜回传成功");
+            call.resolve();
+        } catch (Exception e) {
+            Log.e(TAG, "[" + posId + "] 竞胜回传异常: " + e.getMessage(), e);
+            call.reject("竞胜回传失败: " + e.getMessage());
+        }
+    }
+
+    // ========== 竞败回传 ==========
+    @PluginMethod
+    public void sendLossNotification(PluginCall call) {
+        String posId = call.getString("adId");
+        Number winPrice = call.getNumber("winPrice");
+        Number lossReason = call.getNumber("lossReason");
+        String adnId = call.getString("adnId");
+
+        if (posId == null || winPrice == null || lossReason == null || adnId == null) {
+            call.reject("参数不完整：adId, winPrice, lossReason, adnId 必填");
+            return;
+        }
+
+        Log.d(TAG, ">>> sendLossNotification adId=" + posId + ", winPrice=" + winPrice + ", lossReason=" + lossReason + ", adnId=" + adnId);
+
+        try {
+            RewardVideoAD ad = mAdMap.get(posId);
+            if (ad == null) {
+                Log.w(TAG, "[" + posId + "] 竞败回传跳过：广告实例不存在（可能未加载或已清理）");
+                call.resolve(); // 竞败回传失败不应阻塞
+                return;
+            }
+
+            IBidding bidding = (IBidding) ad;
+            Map<String, Object> params = new HashMap<>();
+            params.put(IBidding.WIN_PRICE, winPrice.intValue());
+            params.put(IBidding.LOSS_REASON, lossReason.intValue());
+            params.put(IBidding.ADN_ID, adnId);
+            bidding.sendLossNotification(params);
+
+            Log.d(TAG, "[" + posId + "] ✅ 竞败回传成功");
+            call.resolve();
+        } catch (Exception e) {
+            Log.w(TAG, "[" + posId + "] 竞败回传异常（不影响主流程）: " + e.getMessage());
+            call.resolve(); // 竞败回传失败不应阻塞
+        }
+    }
+
+    // ========== 展示指定广告位 ==========
     @PluginMethod
     public void showRewardVideoAd(PluginCall call) {
-        Log.d(TAG, "显示广告，mRewardVideoAD=" + mRewardVideoAD);
+        String posId = call.getString("adId");
+        if (posId == null || posId.isEmpty()) {
+            call.reject("广告位ID不能为空");
+            return;
+        }
+
+        Log.d(TAG, ">>> showRewardVideoAd adId=" + posId);
+
+        RewardVideoAD ad = mAdMap.get(posId);
+        if (ad == null) {
+            Log.e(TAG, "广告位 " + posId + " 未加载");
+            call.reject("广告未加载: " + posId);
+            return;
+        }
+
+        boolean isValid = ad.isValid();
+        boolean hasShown = ad.hasShown();
+        Log.d(TAG, "[" + posId + "] 广告状态: isValid=" + isValid + ", hasShown=" + hasShown);
+
+        if (!isValid) {
+            call.reject("广告无效 (isValid=false)");
+            return;
+        }
+        if (hasShown) {
+            call.reject("广告已展示过");
+            return;
+        }
+
+        mCurrentShowAdId = posId;
+        isRewardGiven = false;
 
         Activity activity = getActivity();
         if (activity == null) {
-            Log.e(TAG, "Activity 为空");
             call.reject("Activity 为空");
-            return;
-        }
-
-        if (mRewardVideoAD == null) {
-            Log.e(TAG, "广告未加载");
-            call.reject("广告未加载");
-            return;
-        }
-
-        // 先在当前线程检查广告状态
-        boolean isValid = mRewardVideoAD.isValid();
-        boolean hasShown = mRewardVideoAD.hasShown();
-        Log.d(TAG, "广告状态检查: isValid=" + isValid + ", hasShown=" + hasShown);
-
-        if (!isValid) {
-            Log.e(TAG, "广告无效 (isValid=false)");
-            call.reject("广告无效");
-            return;
-        }
-
-        if (hasShown) {
-            Log.e(TAG, "广告已展示过 (hasShown=true)");
-            call.reject("广告已展示过");
             return;
         }
 
         activity.runOnUiThread(() -> {
             try {
-                Log.d(TAG, "在主线程调用 showAD()...");
+                Log.d(TAG, "[" + posId + "] showAD() 调用中...");
                 pendingShowCall = call;
-                isRewardGiven = false;
-                mRewardVideoAD.showAD();
-                Log.d(TAG, "showAD() 调用成功");
+                ad.showAD();
+                Log.d(TAG, "[" + posId + "] ✅ showAD() 调用成功");
             } catch (Exception e) {
                 Log.e(TAG, "展示广告异常: " + e.getMessage(), e);
                 pendingShowCall = null;
+                mCurrentShowAdId = null;
                 call.reject("展示广告异常: " + e.getMessage());
             }
         });
     }
 
+    // ========== 检查指定广告位是否就绪 ==========
     @PluginMethod
     public void isReady(PluginCall call) {
+        String posId = call.getString("adId");
         JSObject result = new JSObject();
-        boolean ready = mRewardVideoAD != null && mRewardVideoAD.isValid() && !mRewardVideoAD.hasShown();
-        result.put("ready", ready);
+
+        if (posId != null && mAdMap.containsKey(posId)) {
+            RewardVideoAD ad = mAdMap.get(posId);
+            boolean ready = ad != null && ad.isValid() && !ad.hasShown();
+            result.put("ready", ready);
+            result.put("adId", posId);
+        } else {
+            result.put("ready", false);
+            result.put("adId", posId);
+        }
         call.resolve(result);
+    }
+
+    // ========== 清理单个广告位实例 ==========
+    private void cleanupAd(String posId) {
+        try {
+            RewardVideoAD oldAd = mAdMap.remove(posId);
+            if (oldAd != null) {
+                Log.d(TAG, "清理旧实例: " + posId);
+            }
+            mListenerMap.remove(posId);
+        } catch (Exception e) {
+            Log.w(TAG, "清理广告实例失败: " + posId + ", " + e.getMessage());
+        }
+    }
+
+    // ========== 清理所有广告实例 ==========
+    @PluginMethod
+    public void clearAllAds(PluginCall call) {
+        for (String posId : new HashMap<>(mAdMap).keySet()) {
+            cleanupAd(posId);
+        }
+        mCurrentShowAdId = null;
+        mCurrentRewardAdId = null;
+        isRewardGiven = false;
+        Log.d(TAG, "已清理所有广告实例");
+        call.resolve();
     }
 }
