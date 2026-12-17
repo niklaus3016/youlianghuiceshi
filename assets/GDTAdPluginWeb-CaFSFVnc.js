@@ -1,0 +1,1 @@
+import{W as o}from"./index-DQ_WPgkK.js";class a extends o{async loadRewardVideoAd(e){console.log("Web 环境不支持优量汇原生广告")}async showRewardVideoAd(e){console.log("Web 环境不支持优量汇原生广告")}async isReady(e){return{ready:!1}}async sendWinNotification(e){}async sendLossNotification(e){}async clearAllAds(){}async addListener(e,n){return Promise.resolve()}}export{a as GDTAdPluginWeb};
