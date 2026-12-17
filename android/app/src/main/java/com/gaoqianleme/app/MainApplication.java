@@ -1,4 +1,4 @@
-package com.qingxujifen.app;
+package com.wenyuetaluo.app;
 
 import android.app.Application;
 import android.content.Context;
@@ -12,7 +12,7 @@ public class MainApplication extends Application {
 
     private static final String TAG = "MainApplication";
     // 优量汇 AppID
-    private static final String APP_ID = "1218984868";
+    private static final String APP_ID = "1219924621";
 
     @Override
     public void onCreate() {
